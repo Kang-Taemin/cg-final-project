@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>실내 광장의 단풍나무 - 공전 카메라 &amp; 범위 제한</title>
+  <style>
+    body { margin: 16px; background: #18181c; color: #eee; font-family: sans-serif; }
+    canvas { display: block; border: 1px solid #333; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    .panel { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; max-width: 800px; }
+    .controls { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+    .controls-title { font-weight: bold; color: #f0a870; min-width: 72px; font-size: 13px; }
+    label { font-size: 13px; display: flex; align-items: center; gap: 6px; }
+    button { padding: 4px 10px; background: #2d2f36; color: #eee; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
+    button:hover { background: #3b3e47; }
+    .hint { font-size: 12px; color: #aaa; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <canvas id="gl-canvas" width="800" height="600">
+    WebGL을 지원하지 않는 브라우저입니다.
+  </canvas>
+
+  <div class="panel">
+    <!-- 카메라 조작 UI -->
+    <div class="controls">
+      <span class="controls-title">카메라</span>
+      <label>
+        수평 공전 (θ):
+        <input id="cam-theta-slider" type="range" min="-180" max="180" step="1" value="0" />
+        <span id="cam-theta-val">0°</span>
+      </label>
+      <label>
+        상하 고도 (φ):
+        <input id="cam-phi-slider" type="range" min="-8" max="75" step="1" value="8" />
+        <span id="cam-phi-val">8°</span>
+      </label>
+      <label>
+        거리 (r):
+        <input id="cam-radius-slider" type="range" min="3.0" max="10.5" step="0.1" value="9.0" />
+        <span id="cam-radius-val">9.0</span>
+      </label>
+      <button id="cam-reset-btn" type="button">시점 초기화</button>
+    </div>
+
+    <div class="controls">
+      <span class="controls-title">집중 조명</span>
+      <label>
+        직접광 세기:
+        <input id="light-intensity-slider" type="range" min="0" max="200" step="1" value="100" />
+        <span id="light-intensity-val">100%</span>
+      </label>
+      <label>
+        컷오프 각도:
+        <input id="spot-cutoff-slider" type="range" min="5" max="60" step="1" value="25" />
+        <span id="spot-cutoff-val">25°</span>
+      </label>
+    </div>
+
+    <div class="controls">
+      <span class="controls-title">낙엽</span>
+      <label>
+        바람 세기:
+        <input id="wind-strength-slider" type="range" min="0" max="1" step="0.01" value="0.60" />
+        <span id="wind-strength-val">0.60</span>
+      </label>
+      <button id="playback-btn" type="button">일시정지</button>
+      <button id="scene-reset-btn" type="button">전체 초기화</button>
+    </div>
+
+    <!-- 계층 트리 관절 조작 UI -->
+    <div class="controls">
+      <span class="controls-title">나무 관절</span>
+      <label>
+        줄기 회전 (Y):
+        <input id="trunk-slider" type="range" min="-180" max="180" value="0" />
+        <span id="trunk-val">0°</span>
+      </label>
+      <label>
+        좌 가지 각도 (Z):
+        <input id="branch1-slider" type="range" min="5" max="65" value="32" />
+        <span id="branch1-val">32°</span>
+      </label>
+      <label>
+        우 가지 각도 (Z):
+        <input id="branch2-slider" type="range" min="-65" max="-5" value="-30" />
+        <span id="branch2-val">-30°</span>
+      </label>
+    </div>
+    <div class="hint">마우스 드래그: 나무 중심 공전 / 휠: 거리 확대·축소 (벽·바닥·기둥·극점 자동 제한)</div>
+  </div>
+
+  <!-- WebGL 1.0 / GLSL ES 1.00 Vertex Shader -->
+  <script id="vertex-shader" type="x-shader/x-vertex">
+    attribute vec4 vPosition;
+    attribute vec4 vNormal;
+
+    uniform mat4 modelViewMatrix;
+    uniform mat4 projectionMatrix;
+    uniform mat3 normalMatrix;
+    uniform vec4 uLightPosition;
+
+    varying mediump vec3 fNormal;
+    varying mediump vec3 fLight;
+    varying mediump vec3 fEye;
+
+    void main() {
+      vec4 p = modelViewMatrix * vPosition;
+      fNormal = normalMatrix * vNormal.xyz;
+      fLight = uLightPosition.xyz - p.xyz;
+      fEye = -p.xyz;
+      gl_Position = projectionMatrix * p;
+    }
+  </script>
+
+  <!-- 단편 단위 조명 -->
+  <script id="fragment-shader" type="x-shader/x-fragment">
+    precision mediump float;
+    uniform vec4 uColor;
+    uniform vec4 uSpotDirection;
+    uniform float uSpotCutoffCos;
+    uniform float uSpotInnerCos;
+    uniform float uLightIntensity;
+
+    varying mediump vec3 fNormal;
+    varying mediump vec3 fLight;
+    varying mediump vec3 fEye;
+
+    void main() {
+      vec3 N = normalize(fNormal);
+      vec3 L = normalize(fLight);
+      vec3 E = normalize(fEye);
+
+      float cosPsi = dot(-L, normalize(uSpotDirection.xyz));
+      float cone = smoothstep(uSpotCutoffCos, uSpotInnerCos, cosPsi);
+      float spot = cone * pow(max(cosPsi, 0.0), 2.0);
+
+      float nDotL = max(dot(N, L), 0.0);
+      float highlight = 0.0;
+      if (nDotL > 0.0) {
+        highlight = pow(max(dot(reflect(-L, N), E), 0.0), 32.0);
+      }
+
+      vec3 ambient = 0.24 * uColor.rgb;
+      vec3 diffuse = 0.85 * nDotL * uColor.rgb;
+      vec3 specular = vec3(0.22 * highlight);
+      gl_FragColor = vec4(ambient + uLightIntensity * spot * (diffuse + specular), uColor.a);
+    }
+  </script>
+
+  <script src="../Common/webgl-utils.js"></script>
+  <script src="../Common/initShaders.js"></script>
+  <script src="../Common/MV.js"></script>
+  <script src="maple.js"></script>
+</body>
+</html>
